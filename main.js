@@ -1,4 +1,4 @@
-const { Plugin, PluginSettingTab, Setting } = require('obsidian');
+const { Plugin, PluginSettingTab, Setting, ItemView, Notice, debounce } = require('obsidian');
 const { ViewPlugin, Decoration, WidgetType } = require('@codemirror/view');
 const { RangeSetBuilder } = require('@codemirror/state');
 
@@ -6,6 +6,15 @@ const MONTHS = {
 	january: 0, february: 1, march: 2, april: 3, may: 4, june: 5,
 	july: 6, august: 7, september: 8, october: 9, november: 10, december: 11,
 };
+
+const WEEKDAYS = ['sunday', 'monday', 'tuesday', 'wednesday', 'thursday', 'friday', 'saturday'];
+
+// Groups: 1 = LEFT|PASSED, 2 = START|EVERY, 3 = the date or recurrence value.
+const TIMER_PATTERN = String.raw`\[!TIME(LEFT|PASSED),\s*(START|EVERY):\s*([^\]]+)\]`;
+const timerRegex = () => new RegExp(TIMER_PATTERN, 'gi');
+
+const TIMER_LIST_VIEW = 'inline-timer-list';
+const HIGHLIGHT_CLASS = 'inline-time-timer-highlight';
 
 class TimerWidget extends WidgetType {
 	constructor(data, plugin) {
@@ -19,14 +28,88 @@ class TimerWidget extends WidgetType {
 	}
 
 	toDOM() {
-		const span = document.createElement('span');
-		span.className = 'inline-time-timer';
-		span.setAttribute('data-time', JSON.stringify(this.data));
-		span.textContent = this.plugin.getTimeText(this.data);
-		return span;
+		return this.plugin.createTimerSpan(this.data);
 	}
 
 	ignoreEvent() { return false; }
+}
+
+class TimerListView extends ItemView {
+	constructor(leaf, plugin) {
+		super(leaf);
+		this.plugin = plugin;
+	}
+
+	getViewType() { return TIMER_LIST_VIEW; }
+	getDisplayText() { return 'Timers'; }
+	getIcon() { return 'timer'; }
+
+	async onOpen() {
+		const queueRefresh = debounce(() => this.refresh(), 500, true);
+		for (const event of ['modify', 'create', 'delete', 'rename']) {
+			this.registerEvent(this.app.vault.on(event, queueRefresh));
+		}
+		// Timers move between groups as they expire, so regroup every minute.
+		this.registerInterval(window.setInterval(() => this.refresh(), 60 * 1000));
+		await this.refresh();
+	}
+
+	async refresh() {
+		const timers = await this.plugin.findVaultTimers();
+		const now = new Date();
+		const upcoming = timers.filter(t => t.data.mode === 'LEFT' && t.target >= now).sort((a, b) => a.target - b.target);
+		const expired = timers.filter(t => t.data.mode === 'LEFT' && t.target < now).sort((a, b) => b.target - a.target);
+		const countingUp = timers.filter(t => t.data.mode === 'PASSED').sort((a, b) => b.target - a.target);
+
+		const root = this.contentEl;
+		root.empty();
+		root.addClass('inline-timer-list');
+		if (timers.length === 0) {
+			root.createDiv({ cls: 'pane-empty', text: 'No timers in this vault' });
+			return;
+		}
+
+		for (const [title, group] of [['Upcoming', upcoming], ['Expired', expired], ['Counting up', countingUp]]) {
+			if (group.length === 0) continue;
+			const heading = root.createDiv({ cls: 'inline-timer-list-heading' });
+			heading.createSpan({ text: title });
+			if (group === expired) {
+				const archiveAll = heading.createEl('button', { cls: 'inline-timer-list-archive', text: 'Archive all' });
+				archiveAll.addEventListener('click', async () => {
+					await this.plugin.archiveTimers(expired);
+					new Notice(`Archived ${expired.length} timer${expired.length === 1 ? '' : 's'}`);
+				});
+			}
+			for (const timer of group) this.renderRow(root, timer);
+		}
+	}
+
+	renderRow(root, timer) {
+		const row = root.createDiv({ cls: 'inline-timer-list-row' });
+		const open = row.createEl('button', {
+			cls: 'inline-timer-list-open',
+			attr: { title: timer.file.path },
+		});
+		open.createSpan({ cls: 'inline-timer-list-label', text: timer.label });
+		const expired = timer.data.mode === 'LEFT' && timer.target < new Date();
+		if (expired) {
+			open.createSpan({ cls: 'inline-timer-list-date', text: timer.value });
+		} else {
+			open.append(this.plugin.createTimerSpan(timer.data));
+		}
+		open.addEventListener('click', () => {
+			this.app.workspace.getLeaf(false).openFile(timer.file, { eState: { line: timer.line } });
+		});
+
+		if (expired) {
+			const archive = row.createEl('button', {
+				cls: 'inline-timer-list-archive',
+				attr: { title: 'Replace with plain date' },
+			});
+			archive.setText('Archive');
+			archive.addEventListener('click', () => this.plugin.archiveTimers([timer]));
+		}
+	}
 }
 
 module.exports = class InlineTimePlugin extends Plugin {
@@ -36,22 +119,33 @@ module.exports = class InlineTimePlugin extends Plugin {
 	async onload() {
 		await this.loadSettings();
 		this.addSettingTab(new InlineTimeSettingTab(this.app, this));
+		this.applyHighlight();
 
 		this.addCommand({
 			id: 'insert-countdown-block',
 			name: 'Insert countdown block',
-			editorCallback: (editor) => {
-				this.insertTimerBlock(editor, 'TIMELEFT');
-			},
+			editorCallback: (editor) => this.insertTimerBlock(editor, 'TIMELEFT', 'START'),
+		});
+
+		this.addCommand({
+			id: 'insert-recurring-countdown-block',
+			name: 'Insert recurring countdown block',
+			editorCallback: (editor) => this.insertTimerBlock(editor, 'TIMELEFT', 'EVERY'),
 		});
 
 		this.addCommand({
 			id: 'insert-count-up-block',
 			name: 'Insert count-up block',
-			editorCallback: (editor) => {
-				this.insertTimerBlock(editor, 'TIMEPASSED');
-			},
+			editorCallback: (editor) => this.insertTimerBlock(editor, 'TIMEPASSED', 'START'),
 		});
+
+		this.registerView(TIMER_LIST_VIEW, (leaf) => new TimerListView(leaf, this));
+		this.addCommand({
+			id: 'open-timer-list',
+			name: 'Open timer list',
+			callback: () => this.activateTimerList(),
+		});
+		this.addRibbonIcon('timer', 'Open timer list', () => this.activateTimerList());
 
 		this.registerMarkdownPostProcessor((element) => {
 			this.processTimeTags(element);
@@ -67,15 +161,37 @@ module.exports = class InlineTimePlugin extends Plugin {
 
 	onunload() {
 		clearInterval(this.tickInterval);
+		document.body.removeClass(HIGHLIGHT_CLASS);
 	}
 
-	insertTimerBlock(editor, mode) {
-		const tag = `[!${mode}, START: ]`;
-		editor.replaceSelection(tag);
+	applyHighlight() {
+		document.body.toggleClass(HIGHLIGHT_CLASS, this.settings.highlight);
+	}
 
-		// Leave the cursor before the closing bracket so the date can be entered immediately.
-		const cursor = editor.getCursor();
-		editor.setCursor({ line: cursor.line, ch: cursor.ch - 1 });
+	insertTimerBlock(editor, tag, kind) {
+		const placeholder = kind === 'EVERY' ? 'Thu 14:00' : `${this.settings.dateFormat} HH:MM`;
+		const prefix = `[!${tag}, ${kind}: `;
+		const from = editor.getCursor('from');
+		editor.replaceSelection(`${prefix}${placeholder}]`);
+
+		// Select the placeholder so typing replaces it with a real date.
+		const start = { line: from.line, ch: from.ch + prefix.length };
+		editor.setSelection(start, { line: start.line, ch: start.ch + placeholder.length });
+
+		const timeZone = this.timeZoneName();
+		new Notice(kind === 'EVERY'
+			? `Use a weekday (Thu) or day of the month (22nd), then an optional time. Times are in ${timeZone}.`
+			: `Use ${this.settings.dateFormat}, then an optional time like 14:00 or 2pm. Times are in ${timeZone}.`);
+	}
+
+	async activateTimerList() {
+		const { workspace } = this.app;
+		let leaf = workspace.getLeavesOfType(TIMER_LIST_VIEW)[0];
+		if (!leaf) {
+			leaf = workspace.getRightLeaf(false);
+			await leaf.setViewState({ type: TIMER_LIST_VIEW, active: true });
+		}
+		workspace.revealLeaf(leaf);
 	}
 
 	setupEditorExtension() {
@@ -101,7 +217,7 @@ module.exports = class InlineTimePlugin extends Plugin {
 
 			buildDecorations(view) {
 				const builder = new RangeSetBuilder();
-				const regex = /\[!TIME(LEFT|PASSED),\s*START:\s*([^\]]+)\]/gi;
+				const regex = timerRegex();
 
 				for (const { from, to } of view.visibleRanges) {
 					const text = view.state.doc.sliceString(from, to);
@@ -115,7 +231,7 @@ module.exports = class InlineTimePlugin extends Plugin {
 						);
 						if (selectionTouchesTimer) continue;
 
-						const data = plugin.parseTimerData(match[1], match[2].trim());
+						const data = plugin.parseTimerData(match[1], match[2], match[3].trim());
 						if (!data) continue;
 
 						builder.add(start, end, Decoration.replace({
@@ -132,11 +248,21 @@ module.exports = class InlineTimePlugin extends Plugin {
 		});
 	}
 
-	parseTimerData(mode, dateTimeStr) {
-		const written = this.parseMonthNameDate(mode, dateTimeStr);
+	parseTimerData(mode, kind, value) {
+		mode = mode.toUpperCase();
+		if (kind.toUpperCase() === 'EVERY') return this.parseRecurrence(mode, value);
+
+		const written = this.parseMonthNameDate(mode, value);
 		if (written) return written;
 
-		const numeric = dateTimeStr.match(/^(\d{1,2})\/(\d{1,2})\/(\d{4})(?:\s+(.+))?$/);
+		// Year-first dates are unambiguous, so they parse under any Date Format setting.
+		const yearFirst = value.match(/^(\d{4})([\/-])(\d{1,2})\2(\d{1,2})(?:\s+(.+))?$/);
+		if (yearFirst) {
+			const [_, Y, __, M, D, T] = yearFirst;
+			return this.buildTimerData(mode, +Y, +M, +D, T);
+		}
+
+		const numeric = value.match(/^(\d{1,2})\/(\d{1,2})\/(\d{4})(?:\s+(.+))?$/);
 		if (numeric) {
 			const [_, A, B, Y, T] = numeric;
 			const day = this.settings.dateFormat === 'DD/MM/YYYY' ? +A : +B;
@@ -147,16 +273,41 @@ module.exports = class InlineTimePlugin extends Plugin {
 		return null;
 	}
 
+	// "Thu 2pm" repeats weekly; "22nd 9:00" repeats monthly, on the last day in shorter months.
+	parseRecurrence(mode, value) {
+		if (mode !== 'LEFT') return null;
+		const match = value.trim().toLowerCase().match(/^(\S+)(?:\s+(.+))?$/);
+		if (!match) return null;
+
+		let every;
+		const dayOfMonth = match[1].match(/^(\d{1,2})(?:st|nd|rd|th)?$/);
+		if (dayOfMonth) {
+			const day = +dayOfMonth[1];
+			if (day < 1 || day > 31) return null;
+			every = { dayOfMonth: day };
+		} else {
+			const weekday = WEEKDAYS.findIndex(name => match[1].length >= 3 && name.startsWith(match[1]));
+			if (weekday === -1) return null;
+			every = { weekday };
+		}
+
+		const time = this.resolveTime(mode, match[2]);
+		if (!time) return null;
+		return { mode, every, hour: time.hour, minute: time.minute, hasExplicitTime: Boolean(match[2]) };
+	}
+
 	buildTimerData(mode, year, month, day, timeStr) {
 		if (!this.isValidDate(year, month, day)) return null;
-		const hasExplicitTime = Boolean(timeStr && timeStr.trim());
-		const time = hasExplicitTime
-			? this.parseTime(timeStr)
-			: mode === 'LEFT' && this.settings.dateOnlyEndOfDay
-				? { hour: 23, minute: 59 }
-				: { hour: 0, minute: 0 };
+		const time = this.resolveTime(mode, timeStr);
 		if (!time) return null;
-		return { mode, year, month, day, hour: time.hour, minute: time.minute, hasExplicitTime };
+		return { mode, year, month, day, hour: time.hour, minute: time.minute, hasExplicitTime: Boolean(timeStr && timeStr.trim()) };
+	}
+
+	resolveTime(mode, timeStr) {
+		if (timeStr && timeStr.trim()) return this.parseTime(timeStr);
+		return mode === 'LEFT' && this.settings.dateOnlyEndOfDay
+			? { hour: 23, minute: 59 }
+			: { hour: 0, minute: 0 };
 	}
 
 	isValidDate(year, month, day) {
@@ -207,7 +358,7 @@ module.exports = class InlineTimePlugin extends Plugin {
 	}
 
 	processTimeTags(element) {
-		const regex = /\[!TIME(LEFT|PASSED),\s*START:\s*([^\]]+)\]/gi;
+		const regex = timerRegex();
 		const walker = document.createTreeWalker(element, NodeFilter.SHOW_TEXT, {
 			acceptNode: (node) => {
 				const parent = node.parentElement;
@@ -224,14 +375,10 @@ module.exports = class InlineTimePlugin extends Plugin {
 			let lastIndex = 0;
 			regex.lastIndex = 0;
 			for (const match of textNode.textContent.matchAll(regex)) {
-				const data = this.parseTimerData(match[1], match[2].trim());
+				const data = this.parseTimerData(match[1], match[2], match[3].trim());
 				if (!data) continue;
 				fragment.append(textNode.textContent.slice(lastIndex, match.index));
-				const span = document.createElement('span');
-				span.className = 'inline-time-timer';
-				span.setAttribute('data-time', JSON.stringify(data));
-				span.textContent = this.getTimeText(data);
-				fragment.append(span);
+				fragment.append(this.createTimerSpan(data));
 				lastIndex = match.index + match[0].length;
 			}
 			if (lastIndex === 0) continue;
@@ -253,23 +400,171 @@ module.exports = class InlineTimePlugin extends Plugin {
 		return this.buildTimerData(mode, +m[3], month, day, m[4]);
 	}
 
-	createTargetDate(data) {
-		const time = data.hour == null ? this.parseTime(data.timeStr) : data;
-		if (!time) return null;
-		return new Date(data.year, data.month - 1, data.day, time.hour, time.minute, 0, 0);
+	createTargetDate(data, now = new Date()) {
+		if (data.every) return this.nextOccurrence(data, now);
+		return this.zonedDate(data.year, data.month - 1, data.day, data.hour, data.minute);
+	}
+
+	nextOccurrence({ every, hour, minute }, now) {
+		const today = this.wallClock(now);
+		if (every.weekday != null) {
+			const weekdayToday = new Date(Date.UTC(today.year, today.month, today.day)).getUTCDay();
+			const daysAhead = (every.weekday - weekdayToday + 7) % 7;
+			for (const extra of [0, 7]) {
+				const date = this.zonedDate(today.year, today.month, today.day + daysAhead + extra, hour, minute);
+				if (date > now) return date;
+			}
+		}
+
+		// This month's occurrence, or next month's if it has already passed.
+		for (const offset of [0, 1]) {
+			const month = today.month + offset;
+			const lastDay = new Date(Date.UTC(today.year, month + 1, 0)).getUTCDate();
+			const date = this.zonedDate(today.year, month, Math.min(every.dayOfMonth, lastDay), hour, minute);
+			if (date > now) return date;
+		}
+	}
+
+	timeZoneName() {
+		return this.settings.timeZone || Intl.DateTimeFormat().resolvedOptions().timeZone;
+	}
+
+	// The calendar date and time in the configured zone at a given instant.
+	wallClock(instant) {
+		if (!this.settings.timeZone) {
+			return { year: instant.getFullYear(), month: instant.getMonth(), day: instant.getDate() };
+		}
+		if (!this.zoneFormatter || this.zoneFormatter.resolvedOptions().timeZone !== this.settings.timeZone) {
+			this.zoneFormatter = new Intl.DateTimeFormat('en-US', {
+				timeZone: this.settings.timeZone, hourCycle: 'h23',
+				year: 'numeric', month: 'numeric', day: 'numeric', hour: 'numeric', minute: 'numeric', second: 'numeric',
+			});
+		}
+		const parts = {};
+		for (const { type, value } of this.zoneFormatter.formatToParts(instant)) parts[type] = +value;
+		return { year: parts.year, month: parts.month - 1, day: parts.day, hour: parts.hour, minute: parts.minute, second: parts.second };
+	}
+
+	// Converts a date and time in the configured zone to an instant. Overflowing days roll into the next month.
+	zonedDate(year, month, day, hour, minute) {
+		if (!this.settings.timeZone) return new Date(year, month, day, hour, minute, 0, 0);
+		const asUtc = Date.UTC(year, month, day, hour, minute);
+		const offsetAt = (instant) => {
+			const wall = this.wallClock(new Date(instant));
+			return Date.UTC(wall.year, wall.month, wall.day, wall.hour, wall.minute, wall.second) - Math.floor(instant / 1000) * 1000;
+		};
+		// Correct twice so dates near a daylight saving change use that day's offset.
+		let instant = asUtc - offsetAt(asUtc);
+		instant = asUtc - offsetAt(instant);
+		return new Date(instant);
+	}
+
+	createTimerSpan(data) {
+		const span = document.createElement('span');
+		span.className = 'inline-time-timer';
+		span.setAttribute('data-time', JSON.stringify(data));
+		this.renderTimer(span, data);
+		return span;
+	}
+
+	renderTimer(span, data) {
+		const target = this.createTargetDate(data);
+		span.textContent = this.getTimeText(data, target);
+		span.classList.toggle('is-expired', data.mode === 'LEFT' && target < new Date());
 	}
 
 	updateAllTimers() {
 		document.querySelectorAll('span.inline-time-timer').forEach(span => {
-			const data = JSON.parse(span.getAttribute('data-time'));
-			const text = this.getTimeText(data);
-			span.textContent = text;
+			this.renderTimer(span, JSON.parse(span.getAttribute('data-time')));
 		});
 	}
 
-	getTimeText(data) {
+	// Scans the vault for timers outside code, for the timer list.
+	async findVaultTimers() {
+		const now = new Date();
+		const timers = [];
+		for (const file of this.app.vault.getMarkdownFiles()) {
+			const content = await this.app.vault.cachedRead(file);
+			if (!/\[!TIME/i.test(content)) continue;
+
+			const lines = content.split('\n');
+			let inCodeFence = false;
+			let heading = '';
+			lines.forEach((line, lineNumber) => {
+				if (/^\s*(```|~~~)/.test(line)) inCodeFence = !inCodeFence;
+				if (inCodeFence) return;
+				const headingMatch = line.match(/^#{1,6}\s+(.*)$/);
+				if (headingMatch) heading = this.cleanLabel(headingMatch[1]);
+				for (const match of line.matchAll(timerRegex())) {
+					const insideInlineCode = (line.slice(0, match.index).match(/`/g) || []).length % 2 === 1;
+					if (insideInlineCode) continue;
+					const data = this.parseTimerData(match[1], match[2], match[3].trim());
+					if (!data) continue;
+					timers.push({
+						file,
+						line: lineNumber,
+						raw: match[0],
+						value: match[3].trim(),
+						data,
+						target: this.createTargetDate(data, now),
+						label: this.describeTimer(lines, lineNumber, match.index) || heading || file.basename,
+					});
+				}
+			});
+		}
+		return timers;
+	}
+
+	// Labels a timer by the text around it, or by its row and column in a table.
+	describeTimer(lines, lineNumber, index) {
+		const line = lines[lineNumber];
+		if (!line.trim().startsWith('|')) {
+			return this.cleanLabel(line.slice(0, index)) || this.cleanLabel(line);
+		}
+
+		let headerLine = lineNumber;
+		while (headerLine > 0 && lines[headerLine - 1].trim().startsWith('|')) headerLine--;
+		const cells = (text) => text.trim().replace(/^\||\|$/g, '').split('|');
+		const column = line.slice(0, index).split('|').length - 2;
+		const rowName = this.cleanLabel(cells(line)[0] || '');
+		const columnName = headerLine === lineNumber ? '' : this.cleanLabel(cells(lines[headerLine])[column] || '');
+		return [rowName, columnName].filter(Boolean).join(' · ');
+	}
+
+	cleanLabel(text) {
+		return text
+			.replace(timerRegex(), '')
+			.replace(/\[\[(?:[^\]|]*\|)?([^\]]*)\]\]/g, '$1')
+			.replace(/[*_#>`=~|]/g, '')
+			.replace(/^\s*(?:[-+]|\d+\.)\s+(?:\[.\]\s+)?/, '')
+			.replace(/[\s:–—-]+$/, '')
+			.replace(/\s+/g, ' ')
+			.trim();
+	}
+
+	// Replaces expired countdowns with the italic date they counted down to, writing each note once.
+	async archiveTimers(timers) {
+		const byFile = new Map();
+		for (const timer of timers) {
+			if (!byFile.has(timer.file)) byFile.set(timer.file, []);
+			byFile.get(timer.file).push(timer);
+		}
+
+		for (const [file, fileTimers] of byFile) {
+			await this.app.vault.process(file, (content) => {
+				const lines = content.split('\n');
+				for (const timer of fileTimers) {
+					if (lines[timer.line] && lines[timer.line].includes(timer.raw)) {
+						lines[timer.line] = lines[timer.line].replace(timer.raw, `*${timer.value}*`);
+					}
+				}
+				return lines.join('\n');
+			});
+		}
+	}
+
+	getTimeText(data, dt = this.createTargetDate(data)) {
 		const { mode } = data;
-		const dt = this.createTargetDate(data);
 		if (!dt || isNaN(dt)) return '⚠ Invalid Timer';
 		const now = new Date();
 		if (mode === 'LEFT' && dt < now) return this.settings.expiredText;
@@ -304,7 +599,9 @@ module.exports = class InlineTimePlugin extends Plugin {
 		}
 		if (result.length === 0) result.push(this.settings.shortenedForm ? '0s' : '0 seconds');
 
-		return `${result.join(this.settings.separator ? this.settings.separator + ' ' : ' ')} ${mode === 'LEFT' ? this.settings.leftSuffix : this.settings.passedSuffix}`;
+		const text = result.join(this.settings.separator ? this.settings.separator + ' ' : ' ');
+		const suffix = mode === 'LEFT' ? this.settings.leftSuffix : this.settings.passedSuffix;
+		return suffix ? `${text} ${suffix}` : text;
 	}
 
 	getCalendarBreakdown(start, end) {
@@ -388,13 +685,19 @@ module.exports = class InlineTimePlugin extends Plugin {
 				dateOnlyEndOfDay: true,
 				roundUpDays: false,
 				livePreviewCountdown: false,
+				highlight: false,
+				timeZone: '',
 			},
 			await this.loadData()
 		);
+		if (this.settings.timeZone && !Intl.supportedValuesOf('timeZone').includes(this.settings.timeZone)) {
+			this.settings.timeZone = '';
+		}
 	}
 
 	async saveSettings() {
 		await this.saveData(this.settings);
+		this.applyHighlight();
 		this.setupEditorExtension();
 	}
 };
@@ -413,17 +716,33 @@ class InlineTimeSettingTab extends PluginSettingTab {
 
 		new Setting(containerEl)
 			.setName('Date Format')
-			.setDesc('Choose how dates are parsed: DD/MM/YYYY or MM/DD/YYYY')
+			.setDesc('Used for inserted placeholders and to read day-month order in numeric dates. Year-first dates always work.')
 			.addDropdown(dropdown =>
 				dropdown
 					.addOption('DD/MM/YYYY', 'DD/MM/YYYY')
 					.addOption('MM/DD/YYYY', 'MM/DD/YYYY')
+					.addOption('YYYY/MM/DD', 'YYYY/MM/DD')
+					.addOption('YYYY-MM-DD', 'YYYY-MM-DD')
 					.setValue(this.plugin.settings.dateFormat)
 					.onChange(async (value) => {
 						this.plugin.settings.dateFormat = value;
 						await this.plugin.saveSettings();
 					})
 			);
+
+		new Setting(containerEl)
+			.setName('Time zone')
+			.setDesc('Timer dates and times are read in this zone.')
+			.addDropdown(dropdown => {
+				dropdown.addOption('', `System (${Intl.DateTimeFormat().resolvedOptions().timeZone})`);
+				for (const zone of Intl.supportedValuesOf('timeZone')) dropdown.addOption(zone, zone.replace(/_/g, ' '));
+				dropdown.setValue(this.plugin.settings.timeZone)
+					.onChange(async (value) => {
+						this.plugin.settings.timeZone = value;
+						await this.plugin.saveSettings();
+						this.plugin.updateAllTimers();
+					});
+			});
 
 		new Setting(containerEl)
 			.setName('Date-only countdowns end at 11:59 PM')
@@ -442,6 +761,15 @@ class InlineTimeSettingTab extends PluginSettingTab {
 				toggle.setValue(this.plugin.settings.roundUpDays)
 					.onChange(async (value) => {
 						this.plugin.settings.roundUpDays = value;
+						await this.plugin.saveSettings();
+					}));
+
+		new Setting(containerEl)
+			.setName('Highlight timers')
+			.addToggle(toggle =>
+				toggle.setValue(this.plugin.settings.highlight)
+					.onChange(async (value) => {
+						this.plugin.settings.highlight = value;
 						await this.plugin.saveSettings();
 					}));
 
@@ -503,20 +831,20 @@ class InlineTimeSettingTab extends PluginSettingTab {
 		new Setting(containerEl)
 			.setName('Left suffix')
 			.addText(text =>
-				text.setPlaceholder('left')
+				text.setPlaceholder('None')
 					.setValue(this.plugin.settings.leftSuffix)
 					.onChange(async (value) => {
-						this.plugin.settings.leftSuffix = value.trim() || 'left';
+						this.plugin.settings.leftSuffix = value.trim();
 						await this.plugin.saveSettings();
 					}));
 
 		new Setting(containerEl)
 			.setName('Passed suffix')
 			.addText(text =>
-				text.setPlaceholder('passed')
+				text.setPlaceholder('None')
 					.setValue(this.plugin.settings.passedSuffix)
 					.onChange(async (value) => {
-						this.plugin.settings.passedSuffix = value.trim() || 'passed';
+						this.plugin.settings.passedSuffix = value.trim();
 						await this.plugin.saveSettings();
 					}));
 
