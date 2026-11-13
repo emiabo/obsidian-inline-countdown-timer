@@ -2,7 +2,7 @@
   "id": "inline-countdown-timer",
   "name": "Inline Countdown Timer",
   "description": "Shows live countdowns and elapsed time in notes with [!TIMELEFT] and [!TIMEPASSED], including in Live Preview mode, with recurring countdowns and a vault-wide timer list.",
-  "version": "1.3.0",
+  "version": "1.3.1",
   "minAppVersion": "0.12.0",
   "author": "Kazi Aidah Haque",
   "authorUrl": "https://github.com/Kazi-Aidah",

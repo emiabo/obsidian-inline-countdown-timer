@@ -1,6 +1,7 @@
 const { Plugin, PluginSettingTab, Setting, ItemView, Notice, debounce } = require('obsidian');
 const { ViewPlugin, Decoration, WidgetType } = require('@codemirror/view');
 const { RangeSetBuilder } = require('@codemirror/state');
+const { syntaxTree } = require('@codemirror/language');
 
 const MONTHS = {
 	january: 0, february: 1, march: 2, april: 3, may: 4, june: 5,
@@ -157,6 +158,14 @@ module.exports = class InlineTimePlugin extends Plugin {
 
 		this.registerEditorExtension(this.editorExtensions);
 		this.setupEditorExtension();
+
+		// When Sync updates the plugin mid-session, Live Preview tables keep the old version's
+		// render until the note is rebuilt. rebuildView is undocumented, so guard it.
+		if (this.app.workspace.layoutReady) {
+			for (const leaf of this.app.workspace.getLeavesOfType('markdown')) {
+				if (typeof leaf.rebuildView === 'function') leaf.rebuildView();
+			}
+		}
 	}
 
 	onunload() {
@@ -230,6 +239,8 @@ module.exports = class InlineTimePlugin extends Plugin {
 							range.from <= end && range.to >= start
 						);
 						if (selectionTouchesTimer) continue;
+						// Leave timers inside inline code and code blocks as written, matching Reading view.
+						if (/code/.test(syntaxTree(view.state).resolveInner(start + 1, 1).name)) continue;
 
 						const data = plugin.parseTimerData(match[1], match[2], match[3].trim());
 						if (!data) continue;
